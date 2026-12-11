@@ -86,10 +86,17 @@ class ApiControlServer(private val app: Application) {
     // newKeySet() 要 API 24，本仓 minSdk=21；用 newSetFromMap 兼容到 API 1
     private val blocked = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
+    // 直连白名单域名：持久化 prefs + override（规则层 DIRECT，订阅刷新不丢）
+    private val directDomains = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+
     init {
         // 重启 App 后恢复封杀名单（规则层 REJECT 靠 override 持久化）
         runCatching {
             prefs.getStringSet("deny_packages", null)?.let { blocked.addAll(it) }
+        }
+        // 重启恢复直连白名单域名
+        runCatching {
+            prefs.getStringSet("direct_domains", null)?.let { directDomains.addAll(it) }
         }
     }
     @Volatile
@@ -303,6 +310,10 @@ class ApiControlServer(private val app: Application) {
             path == "/api/app/unblock" && method == "POST" -> appBlock(body, false)
             path == "/api/blocks" && method == "GET" ->
                 Resp(200, jo("ok" to true, "blocked" to JSONArray(blocked.sorted())).toString())
+            path == "/api/direct" && method == "POST" -> directSet(body, true)
+            path == "/api/undirect" && method == "POST" -> directSet(body, false)
+            path == "/api/directs" && method == "GET" ->
+                Resp(200, jo("ok" to true, "direct_domains" to JSONArray(directDomains.sorted())).toString())
             path == "/api/capture" && method == "GET" -> captureInfo()
             path == "/api/capture/http" && method == "POST" -> captureHttp(body)
             path == "/api/observe" && method == "GET" -> observeInfo()
@@ -393,6 +404,8 @@ class ApiControlServer(private val app: Application) {
             put("POST /api/history/clear  清空历史")
             put("POST /api/app/kill {package}   立刻掐该 app 现有连接")
             put("POST /api/app/block|unblock {package}   持续封杀/解封")
+            put("POST /api/direct|undirect {domain}   直连白名单(.开头=所有子域)，订阅刷新不丢")
+            put("GET  /api/directs   直连白名单")
             put("GET  /api/blocks / GET /api/capture   名单 / 抓包能力边界")
             put("POST /api/capture/http {enable,port}  可选：开本地 HTTP 明文代理（URL/Header 可见）")
             put("GET|POST /api/observe {find_process}  流量观测开关（always 才能拿到 uid/包名）")
@@ -619,6 +632,37 @@ class ApiControlServer(private val app: Application) {
         } catch (e: Throwable) {
             Log.w("CMFA API applyDenyRules failed: ${e.message}")
         }
+    }
+
+    /** 把直连白名单写进 override → 内核重载 → Go patchDirectRules prepend DIRECT 规则。
+     *  用 query 再 patch，保留 denyPackages/secret 等其它字段，跟封杀名单互不覆盖。 */
+    private fun applyDirectRules() {
+        val cm = clashManager() ?: return
+        try {
+            val ov = cm.queryOverride(Clash.OverrideSlot.Persist)
+            ov.externalController = "127.0.0.1:$CORE_PORT"
+            ov.secret = secret
+            ov.allowLan = false
+            ov.directDomains = directDomains.sorted().takeIf { it.isNotEmpty() }
+            cm.patchOverride(Clash.OverrideSlot.Persist, ov)
+            Log.d("CMFA API: direct rules applied (${directDomains.size})")
+        } catch (e: Throwable) {
+            Log.w("CMFA API applyDirectRules failed: ${e.message}")
+        }
+    }
+
+    /** 直连白名单：POST /api/direct {"domain":".maltose99.xyz"} 加，POST /api/undirect 删。
+     *  domain 以 . 开头 = DOMAIN-SUFFIX（含所有子域），否则精确 DOMAIN。 */
+    private fun directSet(body: String, on: Boolean): Resp {
+        val o = try { JSONObject(body) } catch (e: Throwable) { return err(400, e) }
+        var target = o.optString("domain", "").ifEmpty { o.optString("host", "") }.trim().lowercase()
+        if (target.isBlank()) return Resp(400, jo("ok" to false, "error" to "domain/host required").toString())
+        if (on) directDomains.add(target) else directDomains.remove(target)
+        prefs.edit().putStringSet("direct_domains", HashSet(directDomains)).apply()
+        applyDirectRules()   // 触发内核重载，DIRECT 规则立即生效
+        return Resp(200, jo("ok" to true, "domain" to target, "direct" to on,
+            "enforced_by" to "rule:DIRECT (prepend, survives subscription refresh)",
+            "direct_domains" to JSONArray(directDomains.sorted())).toString())
     }
 
     /** 持续封杀 / 解封：规则层 REJECT（事前拒绝） + 内存黑名单（watchLoop 兜底掐漏网连接）。 */

@@ -72,6 +72,11 @@ data class ConfigurationOverride(
     @SerialName("api-deny-packages")
     var denyPackages: List<String>? = null,
 
+    // API 直连白名单域名：Go 侧 patchDirectRules 会把它转成最前面的
+    // DOMAIN-SUFFIX/DOMAIN,x,DIRECT 规则（订阅刷新不丢、持久直连）
+    @SerialName("api-direct-domains")
+    var directDomains: List<String>? = null,
+
     @SerialName("dns")
     val dns: Dns = Dns(),
 

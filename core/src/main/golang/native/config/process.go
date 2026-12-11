@@ -21,6 +21,7 @@ var processors = []processor{
 	patchExternalController, // must before patchOverride, so we only apply ExternalController in Override settings
 	patchOverride,
 	patchDenyRules, // prepend API 封杀规则（须在 patchOverride 之后，读到最新名单）
+	patchDirectRules, // prepend API 直连白名单域名（须在 patchOverride 之后）
 	patchGeneral,
 	patchProfile,
 	patchDns,
@@ -71,6 +72,60 @@ func readDenyPackages() []string {
 			continue
 		}
 		out = append(out, d.DenyPackages...)
+	}
+	// 去重
+	seen := map[string]bool{}
+	uniq := make([]string, 0, len(out))
+	for _, p := range out {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			uniq = append(uniq, p)
+		}
+	}
+	return uniq
+}
+
+// patchDirectRules 把 API 的直连白名单域名转成最前面的 DIRECT 规则。
+// 用于自建隧道/内网域名（如 *.maltose99.xyz）强制直连，订阅刷新不会丢。
+// 支持 DOMAIN-SUFFIX（以 . 开头）与精确 DOMAIN 两种写法。
+func patchDirectRules(cfg *config.RawConfig, _ string) error {
+	domains := readDirectDomains()
+	if len(domains) == 0 {
+		return nil
+	}
+
+	prepended := make([]string, 0, len(domains))
+	for _, d := range domains {
+		if d == "" {
+			continue
+		}
+		if strings.HasPrefix(d, ".") {
+			prepended = append(prepended, "DOMAIN-SUFFIX,"+strings.TrimPrefix(d, ".")+",DIRECT")
+		} else {
+			prepended = append(prepended, "DOMAIN,"+d+",DIRECT")
+		}
+	}
+	if len(prepended) == 0 {
+		return nil
+	}
+
+	cfg.Rule = append(prepended, cfg.Rule...)
+	log.Infoln("patchDirectRules: prepend %d DIRECT rules", len(prepended))
+	return nil
+}
+
+type directOverride struct {
+	DirectDomains []string `json:"api-direct-domains"`
+}
+
+func readDirectDomains() []string {
+	var out []string
+	for _, slot := range []OverrideSlot{OverrideSlotPersist, OverrideSlotSession} {
+		var d directOverride
+		if err := json.NewDecoder(strings.NewReader(ReadOverride(slot))).Decode(&d); err != nil {
+			continue
+		}
+		out = append(out, d.DirectDomains...)
 	}
 	// 去重
 	seen := map[string]bool{}
