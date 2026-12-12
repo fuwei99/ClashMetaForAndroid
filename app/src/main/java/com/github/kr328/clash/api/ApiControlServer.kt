@@ -89,6 +89,9 @@ class ApiControlServer(private val app: Application) {
     // 直连白名单域名：持久化 prefs + override（规则层 DIRECT，订阅刷新不丢）
     private val directDomains = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
+    // 每个 app 的专属规则：app -> (domains, match, policy)，持久化成 JSON 字符串
+    private val appRules = ConcurrentHashMap<String, Triple<List<String>, String, String>>()
+
     init {
         // 重启 App 后恢复封杀名单（规则层 REJECT 靠 override 持久化）
         runCatching {
@@ -98,6 +101,33 @@ class ApiControlServer(private val app: Application) {
         runCatching {
             prefs.getStringSet("direct_domains", null)?.let { directDomains.addAll(it) }
         }
+        // 重启恢复 app 专属规则
+        runCatching {
+            prefs.getString("app_rules", null)?.let { raw ->
+                val arr = org.json.JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val app = o.optString("app", "")
+                    if (app.isBlank()) continue
+                    val doms = mutableListOf<String>()
+                    val ja = o.optJSONArray("domains")
+                    if (ja != null) for (j in 0 until ja.length()) doms.add(ja.optString(j))
+                    appRules[app] = Triple(doms, o.optString("match", "suffix"), o.optString("policy", "REJECT"))
+                }
+            }
+        }
+    }
+
+    private fun persistAppRules() {
+        val arr = org.json.JSONArray()
+        for ((app, t) in appRules) {
+            val o = org.json.JSONObject().put("app", app).put("match", t.second).put("policy", t.third)
+            val ja = org.json.JSONArray()
+            t.first.forEach { ja.put(it) }
+            o.put("domains", ja)
+            arr.put(o)
+        }
+        prefs.edit().putString("app_rules", arr.toString()).apply()
     }
     @Volatile
     private var lastConns: JSONArray = JSONArray()
@@ -314,6 +344,9 @@ class ApiControlServer(private val app: Application) {
             path == "/api/undirect" && method == "POST" -> directSet(body, false)
             path == "/api/directs" && method == "GET" ->
                 Resp(200, jo("ok" to true, "direct_domains" to JSONArray(directDomains.sorted())).toString())
+            path == "/api/app-rule" && method == "POST" -> appRuleSet(body)
+            path == "/api/app-rule" && method == "DELETE" -> appRuleDelete(body)
+            path == "/api/app-rules" && method == "GET" -> appRulesList()
             path == "/api/capture" && method == "GET" -> captureInfo()
             path == "/api/capture/http" && method == "POST" -> captureHttp(body)
             path == "/api/observe" && method == "GET" -> observeInfo()
@@ -406,6 +439,8 @@ class ApiControlServer(private val app: Application) {
             put("POST /api/app/block|unblock {package}   持续封杀/解封")
             put("POST /api/direct|undirect {domain}   直连白名单(.开头=所有子域)，订阅刷新不丢")
             put("GET  /api/directs   直连白名单")
+            put("POST /api/app-rule {app,domains,match,policy}   给单个 app 设专属规则(AND,高于全局)")
+            put("DELETE /api/app-rule {app} / GET /api/app-rules   删/列 app 专属规则")
             put("GET  /api/blocks / GET /api/capture   名单 / 抓包能力边界")
             put("POST /api/capture/http {enable,port}  可选：开本地 HTTP 明文代理（URL/Header 可见）")
             put("GET|POST /api/observe {find_process}  流量观测开关（always 才能拿到 uid/包名）")
@@ -649,6 +684,72 @@ class ApiControlServer(private val app: Application) {
         } catch (e: Throwable) {
             Log.w("CMFA API applyDirectRules failed: ${e.message}")
         }
+    }
+
+    /** 把 app 专属规则写进 override → 内核重载 → Go patchAppRules prepend AND 规则。
+     *  query 再 patch 保留其它字段。 */
+    private fun applyAppRules() {
+        val cm = clashManager() ?: return
+        try {
+            val ov = cm.queryOverride(Clash.OverrideSlot.Persist)
+            ov.externalController = "127.0.0.1:$CORE_PORT"
+            ov.secret = secret
+            ov.allowLan = false
+            ov.appRules = appRules.map { (app, t) ->
+                ConfigurationOverride.AppRule(app, t.first, t.second, t.third)
+            }.takeIf { it.isNotEmpty() }
+            cm.patchOverride(Clash.OverrideSlot.Persist, ov)
+            Log.d("CMFA API: app rules applied (${appRules.size} apps)")
+        } catch (e: Throwable) {
+            Log.w("CMFA API applyAppRules failed: ${e.message}")
+        }
+    }
+
+    /** POST /api/app-rule {"app":"pkg","domains":["bilibili.com"],"match":"suffix","policy":"REJECT"}
+     *  给单个 app 设专属规则（PROCESS-NAME + DOMAIN 的 AND），高于全局兜底。
+     *  match: suffix(默认)/exact/keyword；policy: REJECT/DIRECT/代理组名。 */
+    private fun appRuleSet(body: String): Resp {
+        val o = try { JSONObject(body) } catch (e: Throwable) { return err(400, e) }
+        val app = o.optString("app", "").ifEmpty { o.optString("package", "") }.trim()
+        if (app.isBlank()) return Resp(400, jo("ok" to false, "error" to "app/package required").toString())
+        val ja = o.optJSONArray("domains")
+        val doms = mutableListOf<String>()
+        if (ja != null) for (i in 0 until ja.length()) {
+            val d = ja.optString(i).trim().lowercase()
+            if (d.isNotBlank()) doms.add(d)
+        }
+        // 也支持单域名简写 {"domain":"bilibili.com"}
+        o.optString("domain", "").trim().lowercase().takeIf { it.isNotBlank() }?.let { doms.add(it) }
+        if (doms.isEmpty()) return Resp(400, jo("ok" to false, "error" to "domains required").toString())
+        val match = o.optString("match", "suffix")
+        val policy = o.optString("policy", "REJECT")
+        appRules[app] = Triple(doms, match, policy)
+        persistAppRules()
+        applyAppRules()
+        return Resp(200, jo("ok" to true, "app" to app, "domains" to JSONArray(doms),
+            "match" to match, "policy" to policy,
+            "enforced_by" to "AND(PROCESS-NAME,DOMAIN) rule prepend, above global fallback").toString())
+    }
+
+    /** DELETE /api/app-rule {"app":"pkg"} 删除 app 的专属规则。 */
+    private fun appRuleDelete(body: String): Resp {
+        val o = try { JSONObject(body) } catch (e: Throwable) { return err(400, e) }
+        val app = o.optString("app", "").ifEmpty { o.optString("package", "") }.trim()
+        if (app.isBlank()) return Resp(400, jo("ok" to false, "error" to "app/package required").toString())
+        val removed = appRules.remove(app)
+        persistAppRules()
+        applyAppRules()
+        return Resp(200, jo("ok" to true, "app" to app, "removed" to (removed != null)).toString())
+    }
+
+    /** GET /api/app-rules 列全部 app 专属规则。 */
+    private fun appRulesList(): Resp {
+        val arr = JSONArray()
+        for ((app, t) in appRules) {
+            arr.put(jo("app" to app, "domains" to JSONArray(t.first),
+                "match" to t.second, "policy" to t.third))
+        }
+        return Resp(200, jo("ok" to true, "rules" to arr).toString())
     }
 
     /** 直连白名单：POST /api/direct {"domain":".maltose99.xyz"} 加，POST /api/undirect 删。

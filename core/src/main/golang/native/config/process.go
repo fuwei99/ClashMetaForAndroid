@@ -22,6 +22,7 @@ var processors = []processor{
 	patchOverride,
 	patchDenyRules, // prepend API 封杀规则（须在 patchOverride 之后，读到最新名单）
 	patchDirectRules, // prepend API 直连白名单域名（须在 patchOverride 之后）
+	patchAppRules, // prepend 每个 app 的专属规则（PROCESS-NAME + DOMAIN AND，高于全局兜底）
 	patchGeneral,
 	patchProfile,
 	patchDns,
@@ -137,6 +138,73 @@ func readDirectDomains() []string {
 		}
 	}
 	return uniq
+}
+
+// patchAppRules 给指定 app 注入专属规则（AND: PROCESS-NAME + DOMAIN），prepend 到最前面，
+// 优先级高于订阅里的全局/兜底规则。典型用途：一页纸容器只许访问学习站、禁刷 B站，
+// 而 RikkaHub(agent) 没有专属规则，不受任何影响。
+// 规则格式：AND,((PROCESS-NAME,app),(DOMAIN-SUFFIX,domain)),POLICY
+// match 支持 suffix(默认)/exact/keyword，policy 支持 REJECT/DIRECT 或任意代理组名。
+type appRuleEntry struct {
+	App     string   `json:"app"`
+	Domains []string `json:"domains"`
+	Match   string   `json:"match"`   // suffix | exact | keyword
+	Policy  string   `json:"policy"`  // REJECT | DIRECT | 代理组名
+}
+
+type appRulesOverride struct {
+	AppRules []appRuleEntry `json:"api-app-rules"`
+}
+
+func readAppRules() []appRuleEntry {
+	var out []appRuleEntry
+	for _, slot := range []OverrideSlot{OverrideSlotPersist, OverrideSlotSession} {
+		var d appRulesOverride
+		if err := json.NewDecoder(strings.NewReader(ReadOverride(slot))).Decode(&d); err != nil {
+			continue
+		}
+		out = append(out, d.AppRules...)
+	}
+	return out
+}
+
+func patchAppRules(cfg *config.RawConfig, _ string) error {
+	rules := readAppRules()
+	if len(rules) == 0 {
+		return nil
+	}
+	prepended := make([]string, 0, len(rules)*4)
+	for _, r := range rules {
+		if r.App == "" || len(r.Domains) == 0 {
+			continue
+		}
+		policy := r.Policy
+		if policy == "" {
+			policy = "REJECT"
+		}
+		m := strings.ToLower(r.Match)
+		for _, d := range r.Domains {
+			d = strings.TrimPrefix(strings.TrimSpace(d), ".")
+			if d == "" {
+				continue
+			}
+			domainRule := "DOMAIN-SUFFIX," + d
+			switch m {
+			case "exact":
+				domainRule = "DOMAIN," + d
+			case "keyword":
+				domainRule = "DOMAIN-KEYWORD," + d
+			}
+			prepended = append(prepended,
+				"AND,((PROCESS-NAME,"+r.App+"),("+domainRule+")),"+policy)
+		}
+	}
+	if len(prepended) == 0 {
+		return nil
+	}
+	cfg.Rule = append(prepended, cfg.Rule...)
+	log.Infoln("patchAppRules: prepend %d app-specific AND rules", len(prepended))
+	return nil
 }
 
 type processor func(cfg *config.RawConfig, profileDir string) error

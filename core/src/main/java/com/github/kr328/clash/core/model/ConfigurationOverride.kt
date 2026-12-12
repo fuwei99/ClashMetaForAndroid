@@ -77,6 +77,19 @@ data class ConfigurationOverride(
     @SerialName("api-direct-domains")
     var directDomains: List<String>? = null,
 
+    // 每个 app 的专属规则：Go 侧 patchAppRules 转成 PROCESS-NAME+DOMAIN AND 规则，
+    // prepend 到最前，高于全局兜底。用于一页纸容器禁刷 B站等精确管控。
+    @SerialName("api-app-rules")
+    var appRules: List<AppRule>? = null,
+
+    @Serializable
+    data class AppRule(
+        @SerialName("app") var app: String,
+        @SerialName("domains") var domains: List<String>,
+        @SerialName("match") var match: String = "suffix",
+        @SerialName("policy") var policy: String = "REJECT",
+    ),
+
     @SerialName("dns")
     val dns: Dns = Dns(),
 
