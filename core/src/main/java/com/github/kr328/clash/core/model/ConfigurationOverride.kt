@@ -82,14 +82,6 @@ data class ConfigurationOverride(
     @SerialName("api-app-rules")
     var appRules: List<AppRule>? = null,
 
-    @Serializable
-    data class AppRule(
-        @SerialName("app") var app: String,
-        @SerialName("domains") var domains: List<String>,
-        @SerialName("match") var match: String = "suffix",
-        @SerialName("policy") var policy: String = "REJECT",
-    ),
-
     @SerialName("dns")
     val dns: Dns = Dns(),
 
@@ -102,6 +94,14 @@ data class ConfigurationOverride(
     @SerialName("geox-url")
     val geoxurl: GeoXUrl = GeoXUrl(),
 ) : Parcelable {
+    @Serializable
+    data class AppRule(
+        @SerialName("app") var app: String,
+        @SerialName("domains") var domains: List<String>,
+        @SerialName("match") var match: String = "suffix",
+        @SerialName("policy") var policy: String = "REJECT",
+    )
+
     @Serializable
     data class Dns(
         @SerialName("enable")
